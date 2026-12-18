@@ -14,7 +14,7 @@
 把原网页版（榜单 + 搜索 + 播放）改成壳内可直接加载的 py 源：
     首页 / 分类 → 酷我热歌榜 / 飙升榜 / 新歌榜 / 短视频热歌榜（30 首一页）
     搜索       → 酷我全站单曲
-    详情       → 单曲（封面 / 歌手 / 专辑 / 时长）
+    详情       → 整页列表铺成选集（点哪首就从哪首开始，播完自动下一首）
     播放       → convert_url_with_sign 取 320k mp3 直链 + LRC 歌词 + 封面
 
 安装：本文件放进 /sdcard/dsplayer/spider/hipy/ → 壳里扫描本地源即可。
@@ -82,6 +82,10 @@ SONGINFO_BUDGET = 4.0
 PLAY_CACHE_TTL = 600
 LRC_CACHE_TTL = 3600
 MAX_REMEMBERED = 300
+# 队列上下文缓存：列表卡片把「整页列表 + 起始位置」编进 vod_id，
+# 详情页据此把整页歌曲铺成选集（音乐播放器按选集连播）
+LIST_CACHE_MAX = 8
+QUEUE_SEP = "~"
 
 UA_WEB = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -215,6 +219,48 @@ def _page_number(pg):
         return 1
 
 
+def _queue_id_bang(bang_id, page, index, rid):
+    """榜单卡片的 vod_id：`b~榜单id~页~页内序号~rid`（末位 rid 供列表拉取失败时退化单曲）。"""
+    return QUEUE_SEP.join(("b", str(bang_id), str(page), str(index), str(rid)))
+
+
+def _queue_id_search(keyword, page, index, rid):
+    """搜索卡片的 vod_id：`s~页~页内序号~rid~关键词`（关键词放最后，允许自带 ~）。"""
+    return QUEUE_SEP.join(("s", str(page), str(index), str(rid), str(keyword)))
+
+
+def _parse_queue_id(value):
+    """解析列表卡片的队列上下文；普通 rid（历史/收藏里的旧 id）返回 {}。"""
+    parts = str(value or "").strip().split(QUEUE_SEP, 4)
+    if len(parts) != 5:
+        return {}
+    kind, first, second, third, rest = parts
+    try:
+        if kind == "b":
+            page = _page_number(second)
+            return {
+                "kind": "b",
+                "bang_id": first,
+                "page": page,
+                "index": max(0, int(third)),
+                "rid": _clean_rid(rest),
+                "key": QUEUE_SEP.join(("b", first, str(page))),
+            }
+        if kind == "s":
+            page = _page_number(first)
+            return {
+                "kind": "s",
+                "keyword": rest,
+                "page": page,
+                "index": max(0, int(second)),
+                "rid": _clean_rid(third),
+                "key": QUEUE_SEP.join(("s", str(page), rest)),
+            }
+    except ValueError:
+        return {}
+    return {}
+
+
 def _lrc_text(lines):
     """lrclist [{time: "12.34", lineLyric: "..."}] → LRC 原文。"""
     out = []
@@ -272,6 +318,7 @@ class Spider(BaseSpider):
             options = {}
         self.options = options
         self._songs = {}
+        self._lists = {}
         self._last_error = ""
         self._csrf = _new_token()
         self._log("init 完成，榜单 %d 个" % len(BANGS))
@@ -297,7 +344,7 @@ class Spider(BaseSpider):
             "首页热歌榜", lambda: self._bang_songs(bang_id, 1), ([], 0)
         )
         self._log("首页 %s -> %d 首" % (name, len(songs)))
-        return {"list": [self._card(song) for song in songs]}
+        return {"list": self._bang_cards(bang_id, 1, songs)}
 
     def categoryContent(self, tid, pg, filter, extend):
         del filter, extend
@@ -311,7 +358,7 @@ class Spider(BaseSpider):
             lambda: self._bang_songs(bang_id, page),
             ([], 0),
         )
-        result = self._page([self._card(song) for song in songs], page, total)
+        result = self._page(self._bang_cards(bang_id, page, songs), page, total)
         self._log("榜单 %s 第 %d 页 -> %d 首 (total=%s pagecount=%s)"
                   % (bang_id, page, len(result["list"]), total, result["pagecount"]))
         return result
@@ -329,7 +376,7 @@ class Spider(BaseSpider):
             lambda: self._search_songs(keyword, page),
             ([], 0),
         )
-        result = self._page([self._card(song) for song in songs], page, total)
+        result = self._page(self._search_cards(keyword, page, songs), page, total)
         self._log("搜索 kw=%s 第 %d 页 -> %d 首 (total=%s pagecount=%s)"
                   % (keyword, page, len(result["list"]), total, result["pagecount"]))
         return result
@@ -338,7 +385,17 @@ class Spider(BaseSpider):
 
     def detailContent(self, ids):
         raw = ids[0] if isinstance(ids, (list, tuple)) and ids else ids
-        rid = _clean_rid(raw)
+        # 列表卡片的 vod_id 带「整页列表 + 起始位置」：详情铺成整页选集，
+        # 起播即入队，音乐播放器播完自动下一首（连播）
+        ctx = _parse_queue_id(raw)
+        if ctx:
+            songs = self._queue_songs(ctx)
+            if len(songs) > 1:
+                queued = self._queue_vod(raw, ctx, songs)
+                if queued:
+                    return {"list": [queued]}
+        # 旧 id（历史/收藏里的裸 rid）或列表拉取失败/仅一首 → 单曲
+        rid = (ctx.get("rid") if ctx else "") or _clean_rid(raw)
         if not rid:
             return {"list": [], "msg": "无效的歌曲 ID"}
 
@@ -354,22 +411,12 @@ class Spider(BaseSpider):
         pic = str(song.get("pic") or "").strip()
         duration = _duration_text(song.get("duration"))
 
-        remarks = " · ".join([part for part in (artist, duration) if part])
-        content_lines = []
-        if artist:
-            content_lines.append("歌手：" + artist)
-        if album:
-            content_lines.append("专辑：" + album)
-        if duration:
-            content_lines.append("时长：" + duration)
-        content_lines.append("来源：酷我音乐")
-
         item = {
-            "vod_id": rid,
+            "vod_id": str(raw or rid),
             "vod_name": name,
             "vod_pic": pic,
-            "vod_remarks": remarks or "单曲",
-            "vod_content": "\n".join(content_lines),
+            "vod_remarks": " · ".join([p for p in (artist, duration) if p]) or "单曲",
+            "vod_content": self._content_of(song, "收录：单曲"),
             "vod_actor": artist,
             "vod_play_from": "酷我音乐",
             "vod_play_url": "%s$%s" % (_safe_label(name), rid),
@@ -648,6 +695,98 @@ class Spider(BaseSpider):
 
     # -- 内部：卡片 / 分页 / 元数据记忆 -------------------------------------
 
+    def _bang_cards(self, bang_id, page, songs):
+        """榜单卡片：vod_id 带整页队列上下文，点任意一首即整页入队连播。"""
+        self._remember_list(QUEUE_SEP.join(("b", str(bang_id), str(page))), songs)
+        return [
+            self._card(song, _queue_id_bang(bang_id, page, index, song.get("rid")))
+            for index, song in enumerate(songs)
+        ]
+
+    def _search_cards(self, keyword, page, songs):
+        self._remember_list(QUEUE_SEP.join(("s", str(page), str(keyword))), songs)
+        return [
+            self._card(song, _queue_id_search(keyword, page, index, song.get("rid")))
+            for index, song in enumerate(songs)
+        ]
+
+    def _remember_list(self, key, songs):
+        if not key or not songs:
+            return
+        self._lists.pop(key, None)  # 重新插入到末尾，LRU 顺序按最近使用
+        self._lists[key] = list(songs)
+        while len(self._lists) > LIST_CACHE_MAX:
+            self._lists.pop(next(iter(self._lists)), None)
+
+    def _queue_songs(self, ctx):
+        """取队列上下文对应的整页歌曲：优先内存缓存，缺失则重拉该页。"""
+        key = str(ctx.get("key") or "")
+        cached = self._lists.get(key)
+        if cached:
+            return list(cached)
+        try:
+            if ctx.get("kind") == "b":
+                songs, _total = self._bang_songs(
+                    ctx.get("bang_id", ""), _page_number(ctx.get("page")))
+            else:
+                songs, _total = self._search_songs(
+                    str(ctx.get("keyword") or ""), _page_number(ctx.get("page")))
+        except Exception as error:
+            self._note_error("连播列表 %s" % key, error)
+            return []
+        if songs:
+            self._remember_list(key, songs)
+        return songs
+
+    def _queue_vod(self, raw_id, ctx, songs):
+        """整页列表 → 单线路选集，并把被点的那首旋到首位（起播就从这首开始）。"""
+        index = max(0, min(_safe_int(ctx.get("index")), len(songs) - 1))
+        ordered = songs[index:] + songs[:index]
+        episodes = []
+        for song in ordered:
+            rid = str(song.get("rid") or "").strip()
+            if not rid:
+                continue
+            label = str(song.get("name") or "").strip() or ("酷我歌曲 " + rid)
+            episodes.append("%s$%s" % (_safe_label(label), rid))
+        if not episodes:
+            return {}
+
+        start = ordered[0]
+        name = str(start.get("name") or "").strip() or "酷我音乐"
+        list_name = ("榜单「%s」" % dict(BANGS).get(str(ctx.get("bang_id")), ctx.get("bang_id"))
+                     if ctx.get("kind") == "b"
+                     else "搜索「%s」" % ctx.get("keyword"))
+        self._log("连播 %s 第%d首起 -> %d 首" % (list_name, index + 1, len(episodes)))
+        return {
+            "vod_id": str(raw_id),
+            "vod_name": name,
+            "vod_pic": str(start.get("pic") or ""),
+            "vod_remarks": "连播 %d 首 · 从第 %d 首开始" % (len(episodes), index + 1),
+            "vod_content": self._content_of(
+                start, "播放列表：%s 共 %d 首，播完自动下一首" % (list_name, len(episodes))),
+            "vod_actor": str(start.get("artist") or ""),
+            "vod_play_from": "酷我音乐",
+            "vod_play_url": "#".join(episodes),
+        }
+
+    @staticmethod
+    def _content_of(song, extra=""):
+        lines = []
+        artist = str(song.get("artist") or "").strip()
+        album = str(song.get("album") or "").strip()
+        duration = _duration_text(song.get("duration"))
+        if artist:
+            lines.append("歌手：" + artist)
+        if album:
+            lines.append("专辑：" + album)
+        if duration:
+            lines.append("时长：" + duration)
+        if extra:
+            lines.append(str(extra))
+        lines.append("来源：酷我音乐")
+        return "\n".join(lines)
+
     def _remember(self, song):
         """列表/详情见到的元数据留内存：详情与播放就不必再请求一次。"""
         rid = str(song.get("rid") or "")
@@ -667,7 +806,7 @@ class Spider(BaseSpider):
         return dict(cached) if cached else {}
 
     @staticmethod
-    def _card(song):
+    def _card(song, vod_id=""):
         remarks = " · ".join(
             part for part in (
                 str(song.get("artist") or "").strip(),
@@ -675,7 +814,7 @@ class Spider(BaseSpider):
             ) if part
         )
         return {
-            "vod_id": song.get("rid", ""),
+            "vod_id": str(vod_id or song.get("rid", "")),
             "vod_name": str(song.get("name") or "").strip() or ("酷我歌曲 " + str(song.get("rid") or "")),
             "vod_pic": str(song.get("pic") or ""),
             "vod_remarks": remarks,
